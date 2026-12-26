@@ -378,6 +378,20 @@ func (n *nat) gc() {
 	}
 }
 
+// clear forgets every flow and finishes the bypassed ones, which nothing
+// tracks once capture stops.
+func (n *nat) clear() {
+	n.mu.Lock()
+	flows := n.flows
+	n.flows = map[flowKey]*flow{}
+	n.mu.Unlock()
+	for _, f := range flows {
+		if f.bypass != nil && n.hooks.FinishBypass != nil {
+			n.hooks.FinishBypass(f.bypass)
+		}
+	}
+}
+
 func (n *nat) size() int {
 	n.mu.RLock()
 	defer n.mu.RUnlock()

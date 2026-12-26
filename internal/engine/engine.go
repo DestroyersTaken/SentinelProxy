@@ -92,6 +92,12 @@ func (e *Engine) Close() {
 	e.wg.Wait()
 }
 
+// CloseConnections force-closes every relayed connection and UDP session.
+func (e *Engine) CloseConnections() {
+	e.Tracker.KillWhere(func(ConnView) bool { return true })
+	e.udp.closeAll()
+}
+
 // Profile returns the active profile (do not modify).
 func (e *Engine) Profile() *config.Profile { return e.st.Load().profile }
 

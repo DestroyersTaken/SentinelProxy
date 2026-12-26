@@ -253,18 +253,24 @@ func (a *API) startLocked() {
 }
 
 func (a *API) stopLocked() {
+	// Before capture ends, so apps still see their connections close.
+	a.eng.CloseConnections()
 	if a.ic != nil {
 		_ = a.ic.Close()
 		a.ic = nil
 	}
 	if a.sysOn {
-		_ = sysproxy.Disable()
-		a.sysOn = false
+		if err := sysproxy.Disable(); err != nil {
+			a.log.Errorf("System proxy could not be turned off: %v", err) // sysOn stays set: the next stop retries
+		} else {
+			a.sysOn = false
+		}
 	}
 	if a.local != nil {
 		_ = a.local.Close()
 		a.local = nil
 	}
+	a.eng.CloseConnections() // any that arrived while stopping
 	a.icErr, a.localErr, a.sysErr = "", "", ""
 	a.running = false
 }

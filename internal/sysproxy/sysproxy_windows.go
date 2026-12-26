@@ -9,7 +9,7 @@ import (
 	"golang.org/x/sys/windows/registry"
 )
 
-const key = `Software\Microsoft\Windows\CurrentVersion\Internet Settings`
+var key = `Software\Microsoft\Windows\CurrentVersion\Internet Settings`
 
 var (
 	wininet           = windows.NewLazySystemDLL("wininet.dll")
@@ -39,6 +39,11 @@ func Enable(addr string) error {
 		prev.enable, _, _ = k.GetIntegerValue("ProxyEnable")
 		prev.server, _, _ = k.GetStringValue("ProxyServer")
 		prev.override, _, _ = k.GetStringValue("ProxyOverride")
+		if prev.server == addr {
+			// Left over from a run that was killed: that is us, not a proxy
+			// to restore.
+			prev = saved{}
+		}
 		prev.ok = true
 	}
 	if err := k.SetStringValue("ProxyServer", addr); err != nil {

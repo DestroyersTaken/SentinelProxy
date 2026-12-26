@@ -31,6 +31,9 @@ type Server struct {
 	user string
 	pass string
 	wg   sync.WaitGroup
+
+	mu    sync.Mutex
+	conns map[net.Conn]struct{}
 }
 
 // Listen starts a mixed proxy server on addr.
@@ -39,7 +42,7 @@ func Listen(eng *engine.Engine, addr, user, pass string) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{eng: eng, ln: ln, user: user, pass: pass}
+	s := &Server{eng: eng, ln: ln, user: user, pass: pass, conns: map[net.Conn]struct{}{}}
 	s.wg.Add(1)
 	go s.serve()
 	return s, nil
@@ -48,10 +51,15 @@ func Listen(eng *engine.Engine, addr, user, pass string) (*Server, error) {
 // Addr is the bound address.
 func (s *Server) Addr() string { return s.ln.Addr().String() }
 
-// Close stops accepting connections (active ones continue until done).
+// Close stops accepting connections and closes the open ones.
 func (s *Server) Close() error {
 	err := s.ln.Close()
-	s.wg.Wait()
+	s.wg.Wait() // no new entries in conns after this
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for c := range s.conns {
+		c.Close()
+	}
 	return err
 }
 
@@ -67,7 +75,15 @@ func (s *Server) serve() {
 			}
 			return
 		}
-		go s.handle(c)
+		s.mu.Lock()
+		s.conns[c] = struct{}{}
+		s.mu.Unlock()
+		go func() {
+			s.handle(c)
+			s.mu.Lock()
+			delete(s.conns, c)
+			s.mu.Unlock()
+		}()
 	}
 }
 

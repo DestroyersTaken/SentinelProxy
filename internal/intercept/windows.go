@@ -39,6 +39,7 @@ type winInterceptor struct {
 	udpLn   *net.UDPConn
 	wg      sync.WaitGroup
 	closed  atomic.Bool
+	done    chan struct{} // closed by Close
 	errors  atomic.Uint64
 	lastErr atomic.Value
 	fakeDNS bool
@@ -76,7 +77,7 @@ func start(eng *engine.Engine, s config.Settings) (Interceptor, error) {
 	udpPort := uint16(udpLn.LocalAddr().(*net.UDPAddr).Port)
 	ensureFirewallRule(eng)
 
-	wi := &winInterceptor{eng: eng, tcpLn: tcpLn, udpLn: udpLn, fakeDNS: s.DNS.Mode == config.DNSFakeIP}
+	wi := &winInterceptor{eng: eng, tcpLn: tcpLn, udpLn: udpLn, fakeDNS: s.DNS.Mode == config.DNSFakeIP, done: make(chan struct{})}
 	hooks := Hooks{
 		Classify: eng.Classify,
 		OwnerPID: func(udp bool, local netip.AddrPort) (uint32, bool) {
@@ -128,11 +129,13 @@ func start(eng *engine.Engine, s config.Settings) (Interceptor, error) {
 		flushDNS()
 	}
 
-	wi.wg.Add(4)
+	wi.wg.Add(3)
 	go wi.packetLoop()
 	go wi.acceptTCP()
-	go wi.serveUDP()
 	go wi.gcLoop()
+	// Not in wg: it may sit in a DNS lookup for seconds, and it uses no
+	// driver handle, so Close does not have to wait for it.
+	go wi.serveUDP()
 	if wi.sock != nil {
 		wi.wg.Add(1)
 		go wi.socketLoop()
@@ -165,6 +168,7 @@ func (wi *winInterceptor) Close() error {
 	if wi.closed.Swap(true) {
 		return nil
 	}
+	close(wi.done)
 	for _, h := range []*wdHandle{wi.net, wi.sock, wi.sniff} {
 		if h != nil {
 			h.Shutdown()
@@ -178,6 +182,7 @@ func (wi *winInterceptor) Close() error {
 			h.Close()
 		}
 	}
+	wi.nat.clear()
 	if wi.fakeDNS {
 		flushDNS() // drop fake answers cached by Windows
 	}
@@ -188,7 +193,9 @@ func (wi *winInterceptor) packetLoop() {
 	defer wi.wg.Done()
 	buf := make([]byte, 65535)
 	var addr wdAddress
-	for {
+	// Recv keeps returning queued packets after Shutdown, but they can no
+	// longer be sent, so stop right away instead of draining the queue.
+	for !wi.closed.Load() {
 		n, err := wi.net.Recv(buf, &addr)
 		if err != nil {
 			if wi.closed.Load() || isShutdown(err) {
@@ -271,9 +278,13 @@ func (wi *winInterceptor) gcLoop() {
 	defer wi.wg.Done()
 	t := time.NewTicker(10 * time.Second)
 	defer t.Stop()
-	for !wi.closed.Load() {
-		<-t.C
-		wi.nat.gc()
+	for {
+		select {
+		case <-wi.done:
+			return
+		case <-t.C:
+			wi.nat.gc()
+		}
 	}
 }
 
@@ -315,7 +326,6 @@ func (wi *winInterceptor) acceptTCP() {
 }
 
 func (wi *winInterceptor) serveUDP() {
-	defer wi.wg.Done()
 	buf := make([]byte, 65535)
 	for {
 		n, from, err := wi.udpLn.ReadFromUDPAddrPort(buf)

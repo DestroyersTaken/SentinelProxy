@@ -211,6 +211,7 @@ func TestWindowsLiveNoLeaks(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ic.Close()
+	t.Logf("relay port %d", ic.(*winInterceptor).nat.relayTCP)
 	settle := func() { time.Sleep(300 * time.Millisecond); reset() } // packets already past us when the switch happened
 	settle()
 	mustProxy("after start")

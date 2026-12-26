@@ -89,7 +89,7 @@ jobs:
           Copy-Item third_party/windivert/* $dir
           go test -c -o "$dir/live.test.exe" ./internal/intercept
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          & "$dir/live.test.exe" "-test.run=^TestWindowsLiveNoLeaks$" "-test.v" "-test.count=3" "-test.timeout=3m"
+          & "$dir/live.test.exe" "-test.run=^TestWindowsLiveNoLeaks$" "-test.v" "-test.count=8" "-test.timeout=3m"
           exit $LASTEXITCODE
       - name: Build
         shell: pwsh

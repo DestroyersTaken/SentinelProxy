@@ -229,6 +229,7 @@ func (wi *winInterceptor) Close() error {
 		}
 	}
 	wi.nat.clear()
+	wi.nat.retire()
 	if wi.set.fakeDNS {
 		flushDNS() // drop fake answers cached by Windows
 	}

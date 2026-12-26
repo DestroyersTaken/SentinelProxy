@@ -195,6 +195,13 @@ func newNAT(h Hooks, relayTCP, relayUDP uint16) *nat {
 	return &nat{hooks: h, relayTCP: relayTCP, relayUDP: relayUDP, flows: map[flowKey]*flow{}}
 }
 
+// retiredRelays holds the TCP relay ports of earlier captures in this
+// process. Their sockets can outlive the capture in the kernel, which keeps
+// retransmitting for a while.
+var retiredRelays sync.Map
+
+func (n *nat) retire() { retiredRelays.Store(n.relayTCP, true) }
+
 func unmap(a netip.Addr) netip.Addr { return a.Unmap() }
 
 func isSpecial(a netip.Addr) bool {
@@ -270,6 +277,9 @@ func (n *nat) outbound(b []byte) Result {
 	}
 	if f == nil {
 		if !udp && !isSYN {
+			if _, old := retiredRelays.Load(p.sport); old {
+				return Result{Drop: true}
+			}
 			if f = n.adopt(key, p); f == nil {
 				return resetApp(b, p)
 			}

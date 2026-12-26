@@ -268,3 +268,22 @@ func TestFakeDNSInjection(t *testing.T) {
 		t.Fatalf("bad injected answer %+v %q", p, res.Inject)
 	}
 }
+
+// After turning off and on again, Windows may still retransmit packets of
+// the previous relay's sockets. They must not reach the real server.
+func TestPreviousRelayIsNotAdopted(t *testing.T) {
+	old, _ := testNAT(false, 5)
+	old.retire()
+	defer retiredRelays.Delete(old.relayTCP)
+	n, _ := testNAT(false, 5)
+	n.relayTCP = 41000
+	relay := netip.AddrPortFrom(netip.MustParseAddr("192.168.1.10"), old.relayTCP)
+	R := netip.MustParseAddrPort("93.184.216.34:50835")
+	if res := n.outbound(ipv4Packet(protoTCP, relay, R, tcpFIN|tcpACK, nil)); !res.Drop || res.Inject != nil {
+		t.Fatalf("packet of the previous relay passed: %+v", res)
+	}
+	// An app that gets the same port later is not affected.
+	if !passes(n.outbound(ipv4Packet(protoTCP, relay, R, tcpSYN, nil))) || !passes(n.outbound(ipv4Packet(protoTCP, relay, R, tcpACK, []byte("x")))) {
+		t.Fatal("new connection from a retired port was touched")
+	}
+}

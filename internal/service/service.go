@@ -231,8 +231,10 @@ func (a *API) startLocked() {
 	switch {
 	case !s.Intercept:
 		if a.ic != nil {
+			a.eng.CloseConnections()
 			_ = a.ic.Close()
 			a.ic = nil
+			a.eng.CloseConnections()
 		}
 	case a.ic != nil:
 		if err := a.ic.Reconfigure(s); err != nil {

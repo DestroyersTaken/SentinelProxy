@@ -153,10 +153,12 @@ func (e *Engine) HandleUDP(f Flow, payload []byte, reply UDPReply) {
 }
 
 func (e *Engine) setupUDP(s *udpSession, f Flow, reply UDPReply) {
-	st := e.st.Load()
-	set := &st.profile.Settings
 	cn := e.Tracker.Open("udp", f.Inbound, f.Src, f.Dst, f.port(), f.App.Name, f.App.PID, f.App.Path)
 	s.conn = cn
+	cn.SetCloser(func() { s.close(); e.udp.remove(s) })
+	// Loaded after Open: a profile applied from here on finds and kills cn.
+	st := e.st.Load()
+	set := &st.profile.Settings
 	domain, src := f.Domain, "request"
 	if domain == "" && f.Dst.IsValid() {
 		domain, src = e.domainFor(st, f.Dst.Addr())
@@ -270,7 +272,6 @@ func (e *Engine) setupUDP(s *udpSession, f Flow, reply UDPReply) {
 	}
 	e.Tracker.SetHops(cn, hops)
 	cn.SetState("active")
-	cn.SetCloser(func() { s.close(); e.udp.remove(s) })
 	if set.LogConnections && f.port() != 53 {
 		e.Log.Add(slog.LevelInfo, "conn", fmt.Sprintf("%s → %s (UDP) via %s (rule %q)", who, s.target, actionText(d, joinHops(hops)), d.RuleName))
 	}

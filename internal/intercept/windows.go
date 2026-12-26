@@ -149,15 +149,21 @@ func (wi *winInterceptor) capture(set captureSettings) error {
 	}
 	udpf := ""
 	if set.udp || set.fakeDNS {
-		udpf = fmt.Sprintf(" or (udp and udp.DstPort != 67 and udp.DstPort != 68 and udp.DstPort != 546 and udp.DstPort != 547) or udp.SrcPort == %d", wi.nat.relayUDP)
+		udpf = " or (udp and udp.DstPort != 67 and udp.DstPort != 68 and udp.DstPort != 546 and udp.DstPort != 547)"
 	}
-	h, err := wi.w.Open(fmt.Sprintf("outbound and not loopback and not impostor and %s and (tcp%s)", ipf, udpf), layerNetwork, 0, 0)
+	// Relay traffic is always captured: whatever is left of it must never
+	// reach the real server, not even after IPv6 or UDP was switched off.
+	h, err := wi.w.Open(fmt.Sprintf("outbound and not loopback and not impostor and ((%s and (tcp%s)) or tcp.SrcPort == %d or udp.SrcPort == %d)",
+		ipf, udpf, wi.nat.relayTCP, wi.nat.relayUDP), layerNetwork, 0, 0)
 	if err != nil {
 		return err
 	}
 	h.SetParam(paramQueueLength, 16384)
 	h.SetParam(paramQueueTime, 2000)
 	h.SetParam(paramQueueSize, 32<<20)
+	if wi.set.udp && !set.udp || wi.set.ipv6 && !set.ipv6 {
+		wi.eng.CloseConnections() // while their packets are still captured
+	}
 	wi.nat.udp.Store(set.udp)
 	done := make(chan struct{})
 	go func() {

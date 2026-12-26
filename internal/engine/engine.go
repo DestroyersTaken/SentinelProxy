@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -96,10 +97,12 @@ func (e *Engine) Close() {
 // Generation changes whenever new rules take effect.
 func (e *Engine) Generation() uint64 { return e.gen.Load() }
 
-// closeMisrouted ends relayed connections that the new rules would treat
-// differently, so none keeps going direct after a rule says proxy or block.
+// closeMisrouted ends relayed connections that the new profile would route
+// differently, so none keeps going direct, or through a proxy that is no
+// longer wanted.
 // Bypassed flows are re-checked by the interceptor (see Generation).
-func (e *Engine) closeMisrouted(st *state) {
+func (e *Engine) closeMisrouted(old, st *state) {
+	routesChanged := !reflect.DeepEqual(old.profile.Proxies, st.profile.Proxies) || !reflect.DeepEqual(old.profile.Chains, st.profile.Chains)
 	e.Tracker.KillWhere(func(v ConnView) bool {
 		if v.Inbound == "bypass" {
 			return false
@@ -113,7 +116,10 @@ func (e *Engine) closeMisrouted(st *state) {
 			return false
 		}
 		d := st.rules.Decide(rules.Meta{App: match.AppInfo{Name: v.App, Path: v.Path, PID: v.PID}, Target: t, Network: config.Protocol(v.Network)})
-		return string(d.Action.Type) != v.Action
+		if string(d.Action.Type) != v.Action {
+			return true
+		}
+		return d.Action.Type == config.ActionProxy && (routesChanged || st.profile.TargetLabel(d.Action.Target) != v.Route)
 	})
 }
 
@@ -190,9 +196,11 @@ func (e *Engine) Apply(p *config.Profile) error {
 	}
 	e.Health.Forget(keep)
 	e.Log.SetLevel(p.Settings.LogLevel)
-	e.st.Store(ns)
+	old := e.st.Swap(ns)
 	e.gen.Add(1)
-	e.closeMisrouted(ns)
+	if old != nil {
+		e.closeMisrouted(old, ns)
+	}
 	go func() {
 		ctx, cancel := context.WithTimeout(e.ctx, 10*time.Second)
 		defer cancel()
@@ -338,9 +346,10 @@ type TCPHook func(err error) error
 // HandleTCP routes one TCP connection and relays it until either side
 // closes. It blocks; call it in its own goroutine.
 func (e *Engine) HandleTCP(client net.Conn, f Flow, onConnect TCPHook) {
+	cn := e.Tracker.Open("tcp", f.Inbound, f.Src, f.Dst, f.port(), f.App.Name, f.App.PID, f.App.Path)
+	// Loaded after Open: a profile applied from here on finds and kills cn.
 	st := e.st.Load()
 	s := &st.profile.Settings
-	cn := e.Tracker.Open("tcp", f.Inbound, f.Src, f.Dst, f.port(), f.App.Name, f.App.PID, f.App.Path)
 	defer e.Tracker.Close(cn)
 	defer client.Close()
 	cn.SetCloser(func() { client.Close() })
@@ -455,6 +464,9 @@ func (e *Engine) HandleTCP(client net.Conn, f Flow, onConnect TCPHook) {
 	}
 	cn.SetState("active")
 	cn.SetCloser(func() { client.Close(); upstream.Close() })
+	if cn.killed.Load() {
+		return // killed while connecting: send nothing upstream
+	}
 	if s.LogConnections {
 		e.Log.Add(slog.LevelInfo, "conn", fmt.Sprintf("%s → %s via %s (rule %q)", who, dest, actionText(d, strings.Join(hops, " → ")), d.RuleName))
 	}

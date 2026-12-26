@@ -11,6 +11,7 @@ import (
 
 // Conn is one tracked connection or UDP session.
 type Conn struct {
+	killed  atomic.Bool // force-closed, possibly while still connecting
 	ID      uint64
 	Network string // "tcp" or "udp"
 	Inbound string // "intercept", "local-proxy" or "bypass"
@@ -484,6 +485,7 @@ func (t *Tracker) Kill(id uint64) bool {
 	}
 	c.mu.Lock()
 	fn := c.closeFn
+	c.killed.Store(true)
 	c.mu.Unlock()
 	if fn != nil {
 		fn()

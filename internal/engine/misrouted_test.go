@@ -51,7 +51,7 @@ func TestApplyClosesOnRouteChange(t *testing.T) {
 	e := New(logx.New(10))
 	defer e.Close()
 	p := config.NewProfile("x")
-	p.Proxies = []config.Proxy{{ID: "a", Name: "A", Type: config.SOCKS5, Host: "127.0.0.1", Port: 1}, {ID: "b", Name: "B", Type: config.SOCKS5, Host: "127.0.0.1", Port: 2}}
+	p.Proxies = []config.Proxy{{ID: "a", Name: "Same name", Type: config.SOCKS5, Host: "127.0.0.1", Port: 1}, {ID: "b", Name: "Same name", Type: config.SOCKS5, Host: "127.0.0.1", Port: 2}}
 	p.DefaultAction = config.Action{Type: config.ActionProxy, Target: "a"}
 	apply := func() {
 		t.Helper()
@@ -60,14 +60,15 @@ func TestApplyClosesOnRouteChange(t *testing.T) {
 		}
 	}
 	apply()
-	open := func(label string) *Conn {
+	open := func(target string) *Conn {
 		c := e.Tracker.Open("tcp", "intercept", netip.MustParseAddrPort("10.0.0.2:5000"), netip.MustParseAddrPort("93.184.216.34:443"), 443, "app.exe", 1, "")
-		if label != "" {
-			e.Tracker.Route(c, "proxy", "", "", label)
+		if target != "" {
+			c.SetTarget(target)
+			e.Tracker.Route(c, "proxy", "", "", "Same name")
 		}
 		return c
 	}
-	c := open(p.TargetLabel("a"))
+	c := open("a")
 	apply()
 	if c.killed.Load() {
 		t.Fatal("unchanged profile closed a connection")
@@ -78,7 +79,7 @@ func TestApplyClosesOnRouteChange(t *testing.T) {
 	if !c.killed.Load() || !undecided.killed.Load() {
 		t.Fatal("connection survived a change of target")
 	}
-	c = open(p.TargetLabel("b"))
+	c = open("b")
 	p.Proxies[1].Port = 3
 	apply()
 	if !c.killed.Load() {

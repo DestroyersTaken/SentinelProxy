@@ -176,6 +176,7 @@ func (e *Engine) setupUDP(s *udpSession, f Flow, reply UDPReply) {
 	routeLabel := ""
 	if d.Action.Type == config.ActionProxy {
 		routeLabel = st.profile.TargetLabel(d.Action.Target)
+		cn.SetTarget(d.Action.Target)
 	}
 	e.Tracker.Route(cn, string(d.Action.Type), d.RuleName, d.RuleID, routeLabel)
 

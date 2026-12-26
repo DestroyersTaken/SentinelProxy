@@ -11,6 +11,7 @@ import (
 
 // Conn is one tracked connection or UDP session.
 type Conn struct {
+	target  string      // ID of the proxy or chain, guarded by mu
 	killed  atomic.Bool // force-closed, possibly while still connecting
 	ID      uint64
 	Network string // "tcp" or "udp"
@@ -59,6 +60,7 @@ type ConnView struct {
 	Port       uint16   `json:"port"`
 	Rule       string   `json:"rule"`
 	RuleID     string   `json:"ruleId"`
+	target     string   // proxy or chain ID; Route is only its label
 	Action     string   `json:"action"`
 	Route      string   `json:"route"`
 	Hops       []string `json:"hops"`
@@ -119,7 +121,7 @@ func (c *Conn) view(t *Tracker) ConnView {
 	v := ConnView{
 		ID: c.ID, Network: c.Network, Inbound: c.Inbound, App: c.app, PID: c.pid, Path: c.path,
 		Src: apString(c.Src), Dst: apString(c.dst), Host: c.host, HostSource: c.hostSource, Port: c.port,
-		Rule: c.rule, RuleID: c.ruleID, Action: c.action, Route: c.route, Hops: c.hops, State: c.state, Error: c.err,
+		Rule: c.rule, RuleID: c.ruleID, target: c.target, Action: c.action, Route: c.route, Hops: c.hops, State: c.state, Error: c.err,
 		Start: c.Start.UnixMilli(), Up: c.up.Load(), Down: c.down.Load(), SpeedUp: c.speedUp, SpeedDown: c.speedDown,
 	}
 	if !c.end.IsZero() {
@@ -273,6 +275,9 @@ func (t *Tracker) Route(c *Conn, action, rule, ruleID, route string) {
 	}
 	t.mu.Unlock()
 }
+
+// SetTarget records the ID of the proxy or chain that carries the connection.
+func (c *Conn) SetTarget(id string) { c.set(func(c *Conn) { c.target = id }) }
 
 // SetHops records the proxies actually used.
 func (t *Tracker) SetHops(c *Conn, hops []string) { c.set(func(c *Conn) { c.hops = hops }) }

@@ -119,7 +119,7 @@ func (e *Engine) closeMisrouted(old, st *state) {
 		if string(d.Action.Type) != v.Action {
 			return true
 		}
-		return d.Action.Type == config.ActionProxy && (routesChanged || st.profile.TargetLabel(d.Action.Target) != v.Route)
+		return d.Action.Type == config.ActionProxy && (routesChanged || d.Action.Target != v.target)
 	})
 }
 
@@ -413,6 +413,7 @@ func (e *Engine) HandleTCP(client net.Conn, f Flow, onConnect TCPHook) {
 	routeLabel := ""
 	if d.Action.Type == config.ActionProxy {
 		routeLabel = st.profile.TargetLabel(d.Action.Target)
+		cn.SetTarget(d.Action.Target)
 	}
 	e.Tracker.Route(cn, string(d.Action.Type), d.RuleName, d.RuleID, routeLabel)
 	who := f.App.Name

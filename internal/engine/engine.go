@@ -70,6 +70,7 @@ type Engine struct {
 	cancel  context.CancelFunc
 	wg      sync.WaitGroup
 	checkMu sync.Mutex
+	gen     atomic.Uint64
 }
 
 // New creates an engine with an empty profile.
@@ -90,6 +91,30 @@ func (e *Engine) Close() {
 	e.cancel()
 	e.udp.closeAll()
 	e.wg.Wait()
+}
+
+// Generation changes whenever new rules take effect.
+func (e *Engine) Generation() uint64 { return e.gen.Load() }
+
+// closeMisrouted ends relayed connections that the new rules would treat
+// differently, so none keeps going direct after a rule says proxy or block.
+// Bypassed flows are re-checked by the interceptor (see Generation).
+func (e *Engine) closeMisrouted(st *state) {
+	e.Tracker.KillWhere(func(v ConnView) bool {
+		if v.Inbound == "bypass" {
+			return false
+		}
+		t := match.Target{Domain: v.Host, Port: v.Port}
+		dst, err := netip.ParseAddrPort(v.Dst)
+		if err == nil {
+			t.IP = dst.Addr()
+		}
+		if err == nil && st.router.IsProxyEndpoint(dst) || v.Host != "" && st.router.IsProxyHost(v.Host, v.Port) {
+			return false
+		}
+		d := st.rules.Decide(rules.Meta{App: match.AppInfo{Name: v.App, Path: v.Path, PID: v.PID}, Target: t, Network: config.Protocol(v.Network)})
+		return string(d.Action.Type) != v.Action
+	})
 }
 
 // CloseConnections force-closes every relayed connection and UDP session.
@@ -166,6 +191,8 @@ func (e *Engine) Apply(p *config.Profile) error {
 	e.Health.Forget(keep)
 	e.Log.SetLevel(p.Settings.LogLevel)
 	e.st.Store(ns)
+	e.gen.Add(1)
+	e.closeMisrouted(ns)
 	go func() {
 		ctx, cancel := context.WithTimeout(e.ctx, 10*time.Second)
 		defer cancel()
@@ -255,6 +282,27 @@ type Verdict struct {
 	Bypass   *Conn
 }
 
+// certainlyDirect reports whether f may leave without the relay, judging by
+// the IP alone.
+func (st *state) certainlyDirect(f *Flow) (rules.Decision, bool) {
+	if f.Dst.IsValid() && st.router.IsProxyEndpoint(f.Dst) {
+		return rules.Decision{Action: config.Action{Type: config.ActionDirect}, RuleName: "Proxy server (loop prevention)", Index: -2}, true
+	}
+	d, certain := st.rules.DecideEarly(meta(f, ""))
+	return d, certain && d.Action.Type == config.ActionDirect
+}
+
+// MayBypass reports whether a connection that is already open outside the
+// relay may stay that way under the current rules.
+func (e *Engine) MayBypass(f Flow) bool {
+	st := e.st.Load()
+	if st.fake != nil && f.Dst.IsValid() && st.fake.Contains(f.Dst.Addr()) {
+		return false
+	}
+	_, ok := st.certainlyDirect(&f)
+	return ok
+}
+
 // Classify decides, from the IP alone, whether a new flow must go through
 // the engine. Flows that are certainly direct bypass the relay unless
 // RelayDirect is on; they are still listed as connections.
@@ -266,15 +314,11 @@ func (e *Engine) Classify(f Flow) Verdict {
 	if st.profile.Settings.RelayDirect {
 		return Verdict{Redirect: true}
 	}
-	loop := f.Dst.IsValid() && st.router.IsProxyEndpoint(f.Dst)
-	domain, src := e.domainFor(st, f.Dst.Addr())
-	d, certain := st.rules.DecideEarly(meta(&f, ""))
-	if !loop && (!certain || d.Action.Type != config.ActionDirect) {
+	d, ok := st.certainlyDirect(&f)
+	if !ok {
 		return Verdict{Redirect: true}
 	}
-	if loop {
-		d = rules.Decision{Action: config.Action{Type: config.ActionDirect}, RuleName: "Proxy server (loop prevention)", Index: -2}
-	}
+	domain, src := e.domainFor(st, f.Dst.Addr())
 	st.rules.Hit(d)
 	c := e.Tracker.Open(f.Network, "bypass", f.Src, f.Dst, f.port(), f.App.Name, f.App.PID, f.App.Path)
 	if domain != "" {

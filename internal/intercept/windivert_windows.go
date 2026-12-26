@@ -29,6 +29,7 @@ const (
 	paramQueueTime   = 1
 	paramQueueSize   = 2
 
+	shutdownRecv = 1
 	shutdownBoth = 3
 )
 
@@ -191,6 +192,10 @@ func (h *wdHandle) CalcChecksums(pkt []byte, addr *wdAddress) {
 }
 
 func (h *wdHandle) Shutdown() { h.w.shutdown.Call(h.h, shutdownBoth) }
+
+// StopRecv stops capturing; packets already queued can still be received
+// and sent.
+func (h *wdHandle) StopRecv() { h.w.shutdown.Call(h.h, shutdownRecv) }
 func (h *wdHandle) Close()    { h.w.close.Call(h.h) }
 
 // Errors seen when a handle is shut down while a Recv is blocked.

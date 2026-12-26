@@ -16,6 +16,9 @@ type Interceptor interface {
 	Name() string
 	// Stats returns backend counters for diagnostics.
 	Stats() Stats
+	// Reconfigure applies new settings without ever pausing the capture. On
+	// error the previous capture keeps running.
+	Reconfigure(s config.Settings) error
 	Close() error
 }
 

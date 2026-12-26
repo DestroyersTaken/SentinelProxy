@@ -38,6 +38,7 @@ const (
 type linuxInterceptor struct {
 	eng     *engine.Engine
 	ln      net.Listener
+	port    int
 	wg      sync.WaitGroup
 	closed  atomic.Bool
 	stats   struct{ packets, redirected, errors atomic.Uint64 }
@@ -73,34 +74,45 @@ func start(eng *engine.Engine, s config.Settings) (Interceptor, error) {
 		}
 		return serr
 	})
+	if err := loadRules(port, s); err != nil {
+		ln.Close()
+		proxy.SetSocketControl(nil)
+		return nil, err
+	}
+	li := &linuxInterceptor{eng: eng, ln: ln, port: port}
+	li.wg.Add(1)
+	go li.accept()
+	eng.Log.Infof("Capturing TCP system-wide with nftables (relay port %d)", port)
+	return li, nil
+}
+
+// Reconfigure swaps the rules in one nftables transaction.
+func (l *linuxInterceptor) Reconfigure(s config.Settings) error { return loadRules(l.port, s) }
+
+func loadRules(port int, s config.Settings) error {
 	v6 := ""
 	if s.InterceptIPv6 {
 		v6 = "ip6 daddr { ::1, fe80::/10, ff00::/8 } return\n    meta nfproto ipv6 meta l4proto tcp redirect to :" + fmt.Sprint(port) + "\n"
 	} else {
 		v6 = "meta nfproto ipv6 return\n"
 	}
-	rules := fmt.Sprintf(`table inet %s {
+	rules := fmt.Sprintf(`add table inet %[1]s
+delete table inet %[1]s
+table inet %[1]s {
   chain output {
     type nat hook output priority -100; policy accept;
-    meta mark 0x%x return
+    meta mark 0x%[2]x return
     ip daddr { 127.0.0.0/8, 224.0.0.0/4, 255.255.255.255 } return
-    meta nfproto ipv4 meta l4proto tcp redirect to :%d
-    %s  }
+    meta nfproto ipv4 meta l4proto tcp redirect to :%[3]d
+    %[4]s  }
 }
 `, nftTable, bypassMark, port, v6)
-	_ = exec.Command("nft", "delete", "table", "inet", nftTable).Run()
 	cmd := exec.Command("nft", "-f", "-")
 	cmd.Stdin = strings.NewReader(rules)
 	if out, err := cmd.CombinedOutput(); err != nil {
-		ln.Close()
-		proxy.SetSocketControl(nil)
-		return nil, fmt.Errorf("nftables: %v: %s", err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("nftables: %v: %s", err, strings.TrimSpace(string(out)))
 	}
-	li := &linuxInterceptor{eng: eng, ln: ln}
-	li.wg.Add(1)
-	go li.accept()
-	eng.Log.Infof("Capturing TCP system-wide with nftables (relay port %d)", port)
-	return li, nil
+	return nil
 }
 
 func (l *linuxInterceptor) Name() string { return "nftables" }

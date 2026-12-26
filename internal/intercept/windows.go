@@ -32,7 +32,10 @@ import (
 type winInterceptor struct {
 	eng     *engine.Engine
 	nat     *nat
+	w       *winDivert
 	net     *wdHandle
+	netDone chan struct{} // packetLoop of net has ended
+	set     captureSettings
 	sock    *wdHandle
 	sniff   *wdHandle
 	tcpLn   net.Listener
@@ -42,7 +45,13 @@ type winInterceptor struct {
 	done    chan struct{} // closed by Close
 	errors  atomic.Uint64
 	lastErr atomic.Value
-	fakeDNS bool
+}
+
+// captureSettings are the settings baked into the capture filter.
+type captureSettings struct{ udp, ipv6, fakeDNS bool }
+
+func captureSettingsOf(s config.Settings) captureSettings {
+	return captureSettings{s.InterceptUDP, s.InterceptIPv6, s.DNS.Mode == config.DNSFakeIP}
 }
 
 func available() (bool, string) {
@@ -77,7 +86,7 @@ func start(eng *engine.Engine, s config.Settings) (Interceptor, error) {
 	udpPort := uint16(udpLn.LocalAddr().(*net.UDPAddr).Port)
 	ensureFirewallRule(eng)
 
-	wi := &winInterceptor{eng: eng, tcpLn: tcpLn, udpLn: udpLn, fakeDNS: s.DNS.Mode == config.DNSFakeIP, done: make(chan struct{})}
+	wi := &winInterceptor{eng: eng, w: w, tcpLn: tcpLn, udpLn: udpLn, done: make(chan struct{})}
 	hooks := Hooks{
 		Classify: eng.Classify,
 		OwnerPID: func(udp bool, local netip.AddrPort) (uint32, bool) {
@@ -89,31 +98,17 @@ func start(eng *engine.Engine, s config.Settings) (Interceptor, error) {
 		App:          procinfo.AppByPID,
 		SelfPID:      procinfo.Self,
 		FinishBypass: eng.Tracker.Close,
-		InterceptUDP: s.InterceptUDP,
-	}
-	if wi.fakeDNS {
-		hooks.AnswerDNS = eng.AnswerDNS
+		MayBypass:    eng.MayBypass,
+		Generation:   eng.Generation,
+		AnswerDNS:    eng.AnswerDNS, // declines unless fake-IP mode is on
 	}
 	wi.nat = newNAT(hooks, tcpPort, udpPort)
 
-	ipf := "ip"
-	if s.InterceptIPv6 {
-		ipf = "(ip or ipv6)"
-	}
-	udpf := ""
-	if s.InterceptUDP || wi.fakeDNS {
-		udpf = fmt.Sprintf(" or (udp and udp.DstPort != 67 and udp.DstPort != 68 and udp.DstPort != 546 and udp.DstPort != 547) or udp.SrcPort == %d", udpPort)
-	}
-	filter := fmt.Sprintf("outbound and not loopback and not impostor and %s and (tcp%s)", ipf, udpf)
-	wi.net, err = w.Open(filter, layerNetwork, 0, 0)
-	if err != nil {
+	if err := wi.capture(captureSettingsOf(s)); err != nil {
 		tcpLn.Close()
 		udpLn.Close()
 		return nil, err
 	}
-	wi.net.SetParam(paramQueueLength, 16384)
-	wi.net.SetParam(paramQueueTime, 2000)
-	wi.net.SetParam(paramQueueSize, 32<<20)
 
 	// Optional helpers: failures only cost accuracy.
 	if h, err := w.Open("event == CONNECT and not loopback", layerSocket, 1, flagSniff|flagRecvOnly); err == nil {
@@ -125,12 +120,8 @@ func start(eng *engine.Engine, s config.Settings) (Interceptor, error) {
 		h.SetParam(paramQueueLength, 16384)
 		wi.sniff = h
 	}
-	if wi.fakeDNS {
-		flushDNS()
-	}
 
-	wi.wg.Add(3)
-	go wi.packetLoop()
+	wi.wg.Add(2)
 	go wi.acceptTCP()
 	go wi.gcLoop()
 	// Not in wg: it may sit in a DNS lookup for seconds, and it uses no
@@ -146,6 +137,52 @@ func start(eng *engine.Engine, s config.Settings) (Interceptor, error) {
 	}
 	eng.Log.Infof("Capturing traffic system-wide with WinDivert (TCP relay %d, UDP relay %d)", tcpPort, udpPort)
 	return wi, nil
+}
+
+// capture opens the packet handle for set. When one is already open, the new
+// one takes over first and the old one is drained, so there is no moment
+// without capture; both share the same flows and relays.
+func (wi *winInterceptor) capture(set captureSettings) error {
+	ipf := "ip"
+	if set.ipv6 {
+		ipf = "(ip or ipv6)"
+	}
+	udpf := ""
+	if set.udp || set.fakeDNS {
+		udpf = fmt.Sprintf(" or (udp and udp.DstPort != 67 and udp.DstPort != 68 and udp.DstPort != 546 and udp.DstPort != 547) or udp.SrcPort == %d", wi.nat.relayUDP)
+	}
+	h, err := wi.w.Open(fmt.Sprintf("outbound and not loopback and not impostor and %s and (tcp%s)", ipf, udpf), layerNetwork, 0, 0)
+	if err != nil {
+		return err
+	}
+	h.SetParam(paramQueueLength, 16384)
+	h.SetParam(paramQueueTime, 2000)
+	h.SetParam(paramQueueSize, 32<<20)
+	wi.nat.udp.Store(set.udp)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		wi.packetLoop(h)
+	}()
+	old, oldDone, dnsChanged := wi.net, wi.netDone, set.fakeDNS != wi.set.fakeDNS
+	wi.net, wi.netDone, wi.set = h, done, set
+	if old != nil {
+		old.StopRecv()
+		<-oldDone
+		old.Close()
+	}
+	if dnsChanged {
+		flushDNS()
+	}
+	return nil
+}
+
+// Reconfigure is not safe for use concurrently with itself or Close.
+func (wi *winInterceptor) Reconfigure(s config.Settings) error {
+	if set := captureSettingsOf(s); set != wi.set {
+		return wi.capture(set)
+	}
+	return nil
 }
 
 func (wi *winInterceptor) Name() string { return "WinDivert" }
@@ -177,26 +214,28 @@ func (wi *winInterceptor) Close() error {
 	wi.tcpLn.Close()
 	wi.udpLn.Close()
 	wi.wg.Wait()
+	if wi.netDone != nil {
+		<-wi.netDone
+	}
 	for _, h := range []*wdHandle{wi.net, wi.sock, wi.sniff} {
 		if h != nil {
 			h.Close()
 		}
 	}
 	wi.nat.clear()
-	if wi.fakeDNS {
+	if wi.set.fakeDNS {
 		flushDNS() // drop fake answers cached by Windows
 	}
 	return nil
 }
 
-func (wi *winInterceptor) packetLoop() {
-	defer wi.wg.Done()
+func (wi *winInterceptor) packetLoop(h *wdHandle) {
 	buf := make([]byte, 65535)
 	var addr wdAddress
 	// Recv keeps returning queued packets after Shutdown, but they can no
 	// longer be sent, so stop right away instead of draining the queue.
 	for !wi.closed.Load() {
-		n, err := wi.net.Recv(buf, &addr)
+		n, err := h.Recv(buf, &addr)
 		if err != nil {
 			if wi.closed.Load() || isShutdown(err) {
 				return
@@ -209,8 +248,8 @@ func (wi *winInterceptor) packetLoop() {
 		if res.Inject != nil {
 			reply := addr
 			reply.setOutbound(false)
-			wi.net.CalcChecksums(res.Inject, &reply)
-			if err := wi.net.Send(res.Inject, &reply); err != nil {
+			h.CalcChecksums(res.Inject, &reply)
+			if err := h.Send(res.Inject, &reply); err != nil {
 				wi.fail(err)
 			}
 		}
@@ -221,9 +260,9 @@ func (wi *winInterceptor) packetLoop() {
 			addr.setOutbound(false)
 		}
 		if res.Modified {
-			wi.net.CalcChecksums(pkt, &addr)
+			h.CalcChecksums(pkt, &addr)
 		}
-		if err := wi.net.Send(pkt, &addr); err != nil && !wi.closed.Load() {
+		if err := h.Send(pkt, &addr); err != nil && !wi.closed.Load() {
 			wi.fail(err)
 		}
 	}

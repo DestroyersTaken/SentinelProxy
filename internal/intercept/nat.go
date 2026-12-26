@@ -149,7 +149,8 @@ type flow struct {
 	remote   netip.AddrPort // R:rp, the original destination
 	app      match.AppInfo
 	redirect bool
-	self     bool
+	self     bool          // never touched: our own, or opened by the remote side
+	gen      atomic.Uint64 // rules generation this verdict is from
 	bypass   *engine.Conn
 	last     atomic.Int64
 	fins     atomic.Uint32
@@ -164,7 +165,10 @@ type Hooks struct {
 	SelfPID      uint32
 	AnswerDNS    func(query []byte) ([]byte, bool)
 	FinishBypass func(c *engine.Conn)
-	InterceptUDP bool
+	// MayBypass re-checks a flow that is already open outside the relay.
+	MayBypass func(engine.Flow) bool
+	// Generation changes when the rules do.
+	Generation func() uint64
 }
 
 // Result tells the capture loop what to do with a packet.
@@ -179,6 +183,7 @@ type nat struct {
 	hooks    Hooks
 	relayTCP uint16
 	relayUDP uint16
+	udp      atomic.Bool // capture UDP
 
 	mu    sync.RWMutex
 	flows map[flowKey]*flow
@@ -203,7 +208,9 @@ func (n *nat) outbound(b []byte) Result {
 	n.packets.Add(1)
 	p, ok := parsePacket(b)
 	if !ok {
-		return Result{}
+		// The filter only delivers TCP and UDP. Whatever cannot be parsed
+		// cannot be checked against the rules either: fail closed.
+		return Result{Drop: true}
 	}
 	udp := p.proto == protoUDP
 	now := time.Now().UnixNano()
@@ -212,7 +219,7 @@ func (n *nat) outbound(b []byte) Result {
 	if (!udp && p.sport == n.relayTCP) || (udp && p.sport == n.relayUDP) {
 		f := n.lookup(udp, p.dport, unmap(p.dst))
 		if f == nil {
-			return Result{} // not ours (e.g. a stray connection): leave it
+			return Result{Drop: true} // stray or forgotten: must not reach the real server
 		}
 		f.last.Store(now)
 		writeAddrs(b, &p, p.dst, p.src)
@@ -226,7 +233,13 @@ func (n *nat) outbound(b []byte) Result {
 	if isSpecial(p.dst) {
 		return Result{}
 	}
-	if udp && !n.hooks.InterceptUDP {
+	if udp && p.dport == 53 && n.hooks.AnswerDNS != nil {
+		if resp, ok := n.hooks.AnswerDNS(p.udpPayload(b)); ok {
+			n.faked.Add(1)
+			return Result{Drop: true, Inject: buildUDPReply(b, p, resp)}
+		}
+	}
+	if udp && !n.udp.Load() {
 		return Result{}
 	}
 
@@ -238,15 +251,30 @@ func (n *nat) outbound(b []byte) Result {
 		n.drop(key, f)
 		f = nil
 	}
+	if f != nil && isSYN && (f.closedAt.Load() != 0 || time.Duration(now-f.last.Load()) > time.Minute) {
+		// Same ports, new connection, maybe another app: decide again.
+		n.drop(key, f)
+		f = nil
+	}
+	if f != nil && !f.self && !f.redirect && f.gen.Load() != n.hooks.Generation() {
+		// The rules changed since this flow was let through.
+		if udp {
+			n.drop(key, f)
+			f = nil
+		} else if gen := n.hooks.Generation(); n.hooks.MayBypass(f.engineFlow(false)) {
+			f.gen.Store(gen)
+		} else {
+			n.drop(key, f)
+			return resetApp(b, p)
+		}
+	}
 	if f == nil {
 		if !udp && !isSYN {
-			return Result{} // connection predates SentinelProxy
-		}
-		if udp && p.dport == 53 && n.hooks.AnswerDNS != nil {
-			if resp, ok := n.hooks.AnswerDNS(p.udpPayload(b)); ok {
-				n.faked.Add(1)
-				return Result{Drop: true, Inject: buildUDPReply(b, p, resp)}
+			if f = n.adopt(key, p); f == nil {
+				return resetApp(b, p)
 			}
+			f.last.Store(now)
+			return Result{}
 		}
 		f = n.newFlow(key, p)
 	}
@@ -272,21 +300,74 @@ func (n *nat) outbound(b []byte) Result {
 	return Result{Inbound: true, Modified: true}
 }
 
-func (n *nat) newFlow(key flowKey, p packet) *flow {
+func (f *flow) engineFlow(udp bool) engine.Flow {
+	network := "tcp"
+	if udp {
+		network = "udp"
+	}
+	return engine.Flow{Network: network, Inbound: "intercept", Src: f.local, Dst: f.remote, App: f.app}
+}
+
+// identify starts a flow for p and finds its owner.
+func (n *nat) identify(udp bool, p packet) *flow {
 	f := &flow{local: netip.AddrPortFrom(unmap(p.src), p.sport), remote: netip.AddrPortFrom(unmap(p.dst), p.dport)}
-	pid, ok := n.hooks.OwnerPID(key.udp, f.local)
-	switch {
-	case ok && pid == n.hooks.SelfPID:
-		f.self = true
-	default:
-		if ok {
+	f.gen.Store(n.hooks.Generation())
+	if pid, ok := n.hooks.OwnerPID(udp, f.local); ok {
+		if f.self = pid == n.hooks.SelfPID; !f.self {
 			f.app = n.hooks.App(pid)
 		}
-		network := "tcp"
-		if key.udp {
-			network = "udp"
-		}
-		v := n.hooks.Classify(engine.Flow{Network: network, Inbound: "intercept", Src: f.local, Dst: f.remote, App: f.app})
+	}
+	return f
+}
+
+// adopt handles a connection that was open before capture started. It
+// returns nil when the rules do not allow it to go on outside the relay.
+func (n *nat) adopt(key flowKey, p packet) *flow {
+	f := n.identify(false, p)
+	if p.flags&tcpSYN != 0 {
+		f.self = true // SYN+ACK: the remote side connected to us
+	}
+	if !f.self && !n.hooks.MayBypass(f.engineFlow(false)) {
+		return nil
+	}
+	n.mu.Lock()
+	n.flows[key] = f
+	n.mu.Unlock()
+	return f
+}
+
+// resetApp swallows an outbound TCP packet and answers it with a reset, so
+// the app reconnects (and is routed) instead of waiting for a timeout.
+func resetApp(b []byte, p packet) Result {
+	if p.flags&tcpRST != 0 {
+		return Result{Drop: true}
+	}
+	out := make([]byte, p.ipLen+20)
+	copy(out, b[:p.ipLen])
+	q := p
+	writeAddrs(out, &q, p.dst, p.src)
+	writePorts(out, &q, p.dport, p.sport)
+	in, l4 := b[p.ipLen:], out[p.ipLen:]
+	n := uint32(p.payload)
+	if p.flags&tcpFIN != 0 {
+		n++
+	}
+	copy(l4[4:8], in[8:12]) // seq = what the app expects next
+	binary.BigEndian.PutUint32(l4[8:], binary.BigEndian.Uint32(in[4:])+n)
+	l4[12], l4[13] = 5<<4, tcpRST|tcpACK
+	if p.v6 {
+		binary.BigEndian.PutUint16(out[4:6], 20)
+	} else {
+		binary.BigEndian.PutUint16(out[2:4], uint16(len(out)))
+		out[8] = 64 // TTL
+	}
+	return Result{Drop: true, Inject: out}
+}
+
+func (n *nat) newFlow(key flowKey, p packet) *flow {
+	f := n.identify(key.udp, p)
+	if !f.self {
+		v := n.hooks.Classify(f.engineFlow(key.udp))
 		f.redirect, f.bypass = v.Redirect, v.Bypass
 	}
 	if f.redirect {

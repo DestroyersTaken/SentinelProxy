@@ -73,6 +73,10 @@ func (t *table) lookup(local netip.AddrPort) (uint32, bool) {
 		if pid, ok := t.rows[netip.AddrPortFrom(unspec(local.Addr()), local.Port())]; ok {
 			return pid, true
 		}
+		// Dual-stack sockets send IPv4 but are listed as bound to [::].
+		if pid, ok := t.rows[netip.AddrPortFrom(netip.IPv6Unspecified(), local.Port())]; ok {
+			return pid, true
+		}
 	}
 	return 0, false
 }

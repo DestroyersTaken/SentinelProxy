@@ -78,6 +78,19 @@ jobs:
       - name: WinDivert driver
         shell: pwsh
         run: ./scripts/fetch-windivert.ps1
+      - name: Live leak test (WinDivert)
+        shell: pwsh
+        timeout-minutes: 4
+        env:
+          SENTINEL_LIVE: "1"
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP "live"
+          New-Item -ItemType Directory $dir | Out-Null
+          Copy-Item third_party/windivert/* $dir
+          go test -c -o "$dir/live.test.exe" ./internal/intercept
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          & "$dir/live.test.exe" "-test.run=^TestWindowsLiveNoLeaks$" "-test.v" "-test.count=3" "-test.timeout=3m"
+          exit $LASTEXITCODE
       - name: Build
         shell: pwsh
         run: |

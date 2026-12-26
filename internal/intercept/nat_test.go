@@ -57,11 +57,13 @@ func testNAT(redirect bool, ownerPID uint32) (*nat, *[]engine.Flow) {
 			seen = append(seen, f)
 			return engine.Verdict{Redirect: redirect}
 		},
-		OwnerPID:     func(bool, netip.AddrPort) (uint32, bool) { return ownerPID, true },
-		App:          func(pid uint32) match.AppInfo { return match.AppInfo{Name: "app.exe", PID: pid} },
-		SelfPID:      99,
-		InterceptUDP: true,
+		OwnerPID:   func(bool, netip.AddrPort) (uint32, bool) { return ownerPID, true },
+		App:        func(pid uint32) match.AppInfo { return match.AppInfo{Name: "app.exe", PID: pid} },
+		SelfPID:    99,
+		MayBypass:  func(engine.Flow) bool { return !redirect },
+		Generation: func() uint64 { return 1 },
 	}, 40000, 40001)
+	n.udp.Store(true)
 	return n, &seen
 }
 
@@ -101,10 +103,106 @@ func TestReflectTCP(t *testing.T) {
 	if len(*seen) != 1 {
 		t.Fatal("classified twice")
 	}
-	// A non-SYN packet of an unknown flow passes untouched.
-	other := ipv4Packet(protoTCP, netip.MustParseAddrPort("192.168.1.10:52000"), R, tcpACK, nil)
-	if res := n.outbound(other); res.Inbound || res.Modified {
-		t.Fatal("pre-existing connection must pass")
+}
+
+func passes(r Result) bool { return !r.Drop && !r.Inbound && !r.Modified && r.Inject == nil }
+
+// Connections opened before capture started must not keep going direct when
+// the rules send them elsewhere.
+func TestPreexistingConnections(t *testing.T) {
+	L := netip.MustParseAddrPort("192.168.1.10:52000")
+	R := netip.MustParseAddrPort("93.184.216.34:443")
+	n, _ := testNAT(true, 5)
+	pkt := ipv4Packet(protoTCP, L, R, tcpACK, []byte("hello"))
+	binary.BigEndian.PutUint32(pkt[24:], 1000)
+	binary.BigEndian.PutUint32(pkt[28:], 7777)
+	res := n.outbound(pkt)
+	if !res.Drop || res.Inject == nil {
+		t.Fatalf("packet leaked: %+v", res)
+	}
+	p, ok := parsePacket(res.Inject)
+	if !ok || p.src != R.Addr() || p.sport != R.Port() || p.dst != L.Addr() || p.dport != L.Port() || p.flags&tcpRST == 0 || p.payload != 0 {
+		t.Fatalf("bad reset %+v", p)
+	}
+	if seq, ack := binary.BigEndian.Uint32(res.Inject[24:]), binary.BigEndian.Uint32(res.Inject[28:]); seq != 7777 || ack != 1005 {
+		t.Fatalf("reset seq %d ack %d", seq, ack)
+	}
+	v6 := n.outbound(ipv6Packet(netip.MustParseAddrPort("[2001:db8::10]:50001"), netip.MustParseAddrPort("[2606:4700::1111]:443"), tcpACK))
+	if p, ok := parsePacket(v6.Inject); !v6.Drop || !ok || p.flags&tcpRST == 0 {
+		t.Fatalf("v6: %+v", v6)
+	}
+	if res := n.outbound(ipv4Packet(protoTCP, L, R, tcpRST, nil)); !res.Drop || res.Inject != nil {
+		t.Fatalf("a reset must be dropped silently: %+v", res)
+	}
+	// Allowed direct, our own, or opened by the remote side: untouched.
+	direct, _ := testNAT(false, 5)
+	self, _ := testNAT(true, 99)
+	if !passes(direct.outbound(ipv4Packet(protoTCP, L, R, tcpACK, nil))) || !passes(self.outbound(ipv4Packet(protoTCP, L, R, tcpACK, nil))) {
+		t.Fatal("direct or own connection was touched")
+	}
+	S := netip.MustParseAddrPort("192.168.1.10:8080")
+	if !passes(n.outbound(ipv4Packet(protoTCP, S, R, tcpSYN|tcpACK, nil))) || !passes(n.outbound(ipv4Packet(protoTCP, S, R, tcpACK, []byte("x")))) {
+		t.Fatal("incoming connection was touched")
+	}
+}
+
+// Flows let through as direct are checked again when the rules change.
+func TestRuleChangeRechecksBypassedFlows(t *testing.T) {
+	n, _ := testNAT(false, 5)
+	gen, proxied := uint64(1), false
+	n.hooks.Generation = func() uint64 { return gen }
+	n.hooks.MayBypass = func(engine.Flow) bool { return !proxied }
+	n.hooks.Classify = func(engine.Flow) engine.Verdict { return engine.Verdict{Redirect: proxied} }
+	L := netip.MustParseAddrPort("192.168.1.10:52000")
+	R := netip.MustParseAddrPort("93.184.216.34:443")
+	tcp := func(flags uint8) Result { return n.outbound(ipv4Packet(protoTCP, L, R, flags, nil)) }
+	udp := func() Result { return n.outbound(ipv4Packet(protoUDP, L, R, 0, []byte("q"))) }
+	if !passes(tcp(tcpSYN)) || !passes(udp()) {
+		t.Fatal("direct flows must pass")
+	}
+	gen++ // still direct
+	if !passes(tcp(tcpACK)) || !passes(udp()) {
+		t.Fatal("unaffected flows must survive a rule change")
+	}
+	gen, proxied = gen+1, true
+	if res := tcp(tcpACK); !res.Drop {
+		t.Fatalf("TCP still direct: %+v", res)
+	}
+	if res := udp(); !res.Inbound {
+		t.Fatalf("UDP still direct: %+v", res)
+	}
+}
+
+// A reused port must not inherit the verdict of the previous connection.
+func TestPortReuseIsDecidedAgain(t *testing.T) {
+	n, seen := testNAT(false, 5)
+	L := netip.MustParseAddrPort("192.168.1.10:52000")
+	R := netip.MustParseAddrPort("93.184.216.34:443")
+	send := func(flags uint8) { n.outbound(ipv4Packet(protoTCP, L, R, flags, nil)) }
+	send(tcpSYN)
+	send(tcpSYN) // retransmission
+	if len(*seen) != 1 {
+		t.Fatal("a retransmitted SYN must not be a new flow")
+	}
+	n.lookup(false, L.Port(), R.Addr()).closedAt.Store(1)
+	send(tcpSYN)
+	if len(*seen) != 2 {
+		t.Fatal("reused port kept the old verdict")
+	}
+}
+
+func TestFailClosed(t *testing.T) {
+	n, _ := testNAT(true, 5)
+	L := netip.MustParseAddrPort("192.168.1.10:52000")
+	R := netip.MustParseAddrPort("93.184.216.34:443")
+	frag := ipv4Packet(protoUDP, L, R, 0, []byte("x"))
+	frag[6] = 0x20
+	if !n.outbound(frag).Drop {
+		t.Fatal("unparseable packet passed")
+	}
+	// Relay traffic of a forgotten flow must not reach the real server.
+	if !n.outbound(ipv4Packet(protoTCP, netip.MustParseAddrPort("192.168.1.10:40000"), R, tcpRST, nil)).Drop {
+		t.Fatal("stray relay packet passed")
 	}
 }
 
@@ -156,6 +254,7 @@ func TestReflectIPv6AndUDP(t *testing.T) {
 
 func TestFakeDNSInjection(t *testing.T) {
 	n, _ := testNAT(true, 5)
+	n.udp.Store(false) // fake DNS works without UDP capture
 	n.hooks.AnswerDNS = func(q []byte) ([]byte, bool) { return append([]byte("ANSWER:"), q...), true }
 	L := netip.MustParseAddrPort("192.168.0.2:53000")
 	R := netip.MustParseAddrPort("192.168.0.1:53")

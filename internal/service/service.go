@@ -54,6 +54,7 @@ type API struct {
 	ic       intercept.Interceptor
 	icErr    string
 	local    *inbound.Server
+	localCfg [3]string // listen, user, password that local runs with
 	localErr string
 	sysOn    bool
 	sysErr   string
@@ -216,40 +217,84 @@ func (a *API) SetRunning(on bool) State {
 // Toggle flips the running state.
 func (a *API) Toggle() State { return a.SetRunning(!a.GetState().Running) }
 
+// startCapture is replaced in tests.
+var startCapture = intercept.Start
+
+// startLocked turns proxying on, or brings a running setup in line with the
+// profile. Whatever stays wanted is never paused: a gap would let apps
+// connect directly and expose the real IP.
 func (a *API) startLocked() {
-	a.stopLocked()
 	a.running = true
 	s := a.profile.Settings
-	if s.LocalProxy {
+
+	a.icErr = ""
+	switch {
+	case !s.Intercept:
+		if a.ic != nil {
+			_ = a.ic.Close()
+			a.ic = nil
+		}
+	case a.ic != nil:
+		if err := a.ic.Reconfigure(s); err != nil {
+			a.icErr = err.Error()
+			a.log.Errorf("New capture settings could not be applied, the previous ones stay active: %v", err)
+		}
+	default:
+		ic, err := startCapture(a.eng, s)
+		if err != nil {
+			a.icErr = err.Error()
+			a.log.Errorf("System-wide capture unavailable: %v", err)
+		} else {
+			a.ic = ic
+		}
+	}
+
+	cfg := [3]string{s.LocalProxyListen, s.LocalProxyUser, s.LocalProxyPassword}
+	if a.local != nil && (!s.LocalProxy || cfg != a.localCfg) {
+		_ = a.local.Close()
+		a.local = nil
+	}
+	a.localErr = ""
+	if s.LocalProxy && a.local == nil {
 		srv, err := inbound.Listen(a.eng, s.LocalProxyListen, s.LocalProxyUser, s.LocalProxyPassword)
 		if err != nil {
 			a.localErr = err.Error()
 			a.log.Errorf("Local proxy on %s: %v", s.LocalProxyListen, err)
 		} else {
-			a.local = srv
-			a.localErr = ""
+			a.local, a.localCfg = srv, cfg
 			a.log.Infof("Local proxy (SOCKS5/SOCKS4/HTTP) listening on %s", srv.Addr())
 		}
 	}
-	if s.SystemProxy && a.local != nil {
+
+	a.sysErr = ""
+	switch {
+	case !s.SystemProxy || !s.LocalProxy:
+		a.disableSysProxy()
+	case a.local != nil:
 		if err := sysproxy.Enable(a.local.Addr()); err != nil {
 			a.sysErr = err.Error()
 			a.log.Errorf("System proxy: %v", err)
 		} else {
-			a.sysOn, a.sysErr = true, ""
+			a.sysOn = true
 			a.log.Infof("System proxy set to %s", a.local.Addr())
 		}
-	}
-	if s.Intercept {
-		ic, err := intercept.Start(a.eng, s)
-		if err != nil {
-			a.icErr = err.Error()
-			a.log.Errorf("System-wide capture unavailable: %v", err)
-		} else {
-			a.ic, a.icErr = ic, ""
-		}
+	case a.sysOn:
+		// Fail closed: apps get an error instead of a direct connection.
+		a.sysErr = "the local proxy is not running; the system proxy stays on so nothing goes direct"
+		a.log.Errorf("System proxy: %s", a.sysErr)
 	}
 	a.log.Infof("Proxying turned on (profile %q)", a.profile.Name)
+}
+
+func (a *API) disableSysProxy() {
+	if !a.sysOn {
+		return
+	}
+	if err := sysproxy.Disable(); err != nil {
+		a.log.Errorf("System proxy could not be turned off: %v", err) // sysOn stays set: the next stop retries
+		return
+	}
+	a.sysOn = false
 }
 
 func (a *API) stopLocked() {
@@ -259,13 +304,7 @@ func (a *API) stopLocked() {
 		_ = a.ic.Close()
 		a.ic = nil
 	}
-	if a.sysOn {
-		if err := sysproxy.Disable(); err != nil {
-			a.log.Errorf("System proxy could not be turned off: %v", err) // sysOn stays set: the next stop retries
-		} else {
-			a.sysOn = false
-		}
-	}
+	a.disableSysProxy()
 	if a.local != nil {
 		_ = a.local.Close()
 		a.local = nil
@@ -328,7 +367,7 @@ func (a *API) SaveProfile(p *config.Profile) SaveResult {
 	old := a.profile.Settings
 	a.profile = p.Clone()
 	if a.running && listenerSettingsChanged(old, p.Settings) {
-		a.log.Infof("Capture settings changed; restarting")
+		a.log.Infof("Capture settings changed; applying")
 		a.startLocked()
 	}
 	res.OK = true
@@ -379,6 +418,7 @@ func (a *API) SwitchProfile(name string) (State, error) {
 	a.profile = p
 	if a.running {
 		a.startLocked()
+		a.eng.CloseConnections() // reconnects are captured and use the new profile
 	}
 	a.log.Infof("Switched to profile %q", p.Name)
 	a.changed()
